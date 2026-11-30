@@ -12,11 +12,11 @@ import tempfile
 
 from .editor import ReportEditor
 from .providers import now
-from .report_layout import render_report
+from .report_layout import LAYOUT_VERSION, render_report
 from .store import Store, atomic_json
 
 
-def restyle_report(store, record_id):
+def restyle_report(store, record_id, *, force=False):
     """Publish one new main PDF and retain a complete pre-refresh snapshot."""
     with store.lock:
         folder=store.folder(record_id)
@@ -26,7 +26,7 @@ def restyle_report(store, record_id):
         artifacts=original.get('artifacts') or {}
         if not artifacts.get('pdf'):
             return False
-        if (artifacts.get('layout_version')==5 and artifacts.get('report_style')=='signature'
+        if (not force and artifacts.get('layout_version')==LAYOUT_VERSION and artifacts.get('report_style')=='signature'
                 and (folder/artifacts['pdf']).is_file()):
             return False
         if (original.get('job') or {}).get('state') in ('queued','running'):
@@ -59,11 +59,12 @@ def restyle_report(store, record_id):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root',default='data/records',type=Path)
+    parser.add_argument('--force',action='store_true',help='Refresh saved PDFs even when their layout version is current.')
     args=parser.parse_args(argv)
     store=Store(args.root)
     updated=0
     for path in sorted(args.root.glob('*/record.json')):
-        changed=restyle_report(store,path.parent.name)
+        changed=restyle_report(store,path.parent.name,force=args.force)
         updated+=int(changed)
         print(path.parent.name+(': updated' if changed else ': already styled or no report'))
     print('Updated %s saved reports.'%updated)

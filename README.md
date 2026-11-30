@@ -143,6 +143,23 @@ python3 -m screening.restyle_reports --root data/records
 
 The command creates a new main PDF, updates the current download and saves the previous record under `history/before-signature-*.json`. It preserves the revision, approval, assessment date, inputs, evidence, analysis, narrative, companion PDFs and CSV/PNG exports. Previous PDFs remain available in the record folder; rerunning the command skips reports already using this layout. Records without generated reports are left alone. Reports using an incompatible older financial model must be regenerated through the normal workflow instead.
 
+### Risk scores
+
+Page 9 uses the same Lacewing screening scale for residential and commercial properties. The scorecard prints the five bands beside the property figures. Read the first matching band from left to right.
+
+| Modelled exposure | 1 · Low | 2 | 3 · Moderate | 4 | 5 · High |
+| --- | --- | --- | --- | --- | --- |
+| Loan as a share of purchase price | ≤40% | >40–60% | >60–75% | >75–85% | >85% |
+| Operating income divided by debt service | ≥1.75× | 1.50–<1.75× | 1.25–<1.50× | 1.00–<1.25× | <1.00× |
+| Scheduled rent lost over the modelled holding period | ≤2% | >2–5% | >5–10% | >10–20% | >20% |
+| Operating-cost lines with no annual budget | 0% | >0–10% | >10–25% | >25–50% | >50% |
+| EPC rating | A or B | C | D | E | F or G |
+| River or sea flood rating | Very low | Low | Medium | High | Very high |
+
+The environment theme takes the higher of the EPC and river or sea flood scores and requires both inputs. The property-specific qualifications cover other site risks. Cash purchases score 1 for both leverage and borrowing. The letting measure includes modelled voids and rent-free periods. The budget measure counts an explicit £0 as a priced line.
+
+The overall score is the equal-weight mean of the five themes, rounded half up to one decimal. Grey **N/R** means the model lacks the evidence needed to rate that theme. Three or four rated themes produce a **partial** mean with coverage shown. Fewer than three leave the overall score unrated. Colours follow the nearest whole score, rounding ties towards higher risk.
+
 ## Evidence and calculations
 
 New property briefs require the property address, postcode, type and bedroom count, alongside contact details and essential buyer/financing information. Floor area, construction age, condition, bathrooms, outdoor space and parking are recommended but can be unknown. Automated valuations require those details to be available by the time research runs; missing details do not prevent saving the brief. Studios and converted flats use the flat model; bungalows use their detached/semi-detached/terraced attachment. The report flags these broader categories. New-build and confirmed tenure information filter the recorded-sale requests. The property profile runs first and can fill missing size, age, EPC and tenure only when the identity matches; the floor-area lookup can also fill remaining gaps when it finds an unambiguous match. These lookups are not guaranteed to find every field and never overwrite client-supplied facts. House aliases and town formatting differences are accepted only with matching postcode, numbered street and no ambiguous flat/unit identifiers.

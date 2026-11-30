@@ -220,8 +220,9 @@ class PDFTests(unittest.TestCase):
                      str(Path(folder) / artifacts['pdf']), '-'], text=True)
                 self.assertIn('Projected equity', ' '.join(page.split()))
                 rows = [line.split() for line in page.splitlines()]
-                equity = {int(row[0]): row[-1] for row in rows
-                          if len(row) == 6 and row[0].isdigit()}
+                years = next(row[1:] for row in rows if row[:2]==['Year','1'])
+                amounts = next(row[2:] for row in rows if row[:2]==['Projected','equity'] and row[2].startswith('£'))
+                equity = dict(zip(map(int,years),amounts))
                 for year, amount in expected.items():
                     self.assertEqual(equity.get(year), amount)
                 self.assertEqual(artifacts['page_count'], 10)

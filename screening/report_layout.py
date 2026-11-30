@@ -5,7 +5,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph, Table, TableStyle, Spacer, Image, Flowable
@@ -17,9 +17,12 @@ from .providers import now
 from . import branding
 from .source_report import CitationIndex
 from .commercial import is_commercial
-from .report_visuals import (Stack, Columns, ResponsiveTable, Cover, Chart, numeric_cell,
+from .risk_scorecard import printed_bands, overall_score, scorecard_rows
+from .report_detail_charts import SiteCheckChart, SalePriceChart, StampDutyChart
+from .report_visuals import (Stack, Columns, ResponsiveTable, Cover, Chart, RiskBadge, ScorecardHeading, numeric_cell,
                              PAPER, GREEN, GOLD, MUTED, PHOTO, RED)
 
+LAYOUT_VERSION=10
 
 class Photograph(Flowable):
     def __init__(self, path, width, height, placeholder='Property photograph not supplied'):
@@ -38,8 +41,9 @@ class Photograph(Flowable):
 
 
 class Layout:
-    width=A4[0]-57
-    body_top=A4[1]-112.5
+    page_size=landscape(A4)
+    width=page_size[0]-57
+    body_top=page_size[1]-112.5
     bottom=42
 
     def __init__(self,record,editor,as_of=None):
@@ -63,6 +67,30 @@ class Layout:
 
     def heading(self,text):return self.paragraph(text,15,'heading',True,5)
 
+    def risk_scorecard(self, rows):
+        scores=[row[-1] for row in rows]
+        rated=sum(score is not None for score in scores)
+        overall=overall_score(scores)
+        size=8*self.density*self.editor.style['font_scale']
+        font=FONTS[self.editor.style['font_family']]
+        prefix='Overall risk (partial)  ' if overall is not None and rated<len(rows) else 'Overall risk  '
+        title=ScorecardHeading(self.heading('Risk scorecard'),RiskBadge(overall,font,size,prefix))
+        bands=printed_bands()
+        scored=[['Risk and evidence','Score','1 · Low','2','3','4','5 · High']]
+        for theme,measure,evidence,score in rows:
+            detail=self.paragraph(measure+' · '+evidence,7.8,kind=None,space=0)
+            label=self.paragraph(theme,8,'label',True,0)
+            scored.append([Stack([label,detail]),RiskBadge(score,font,size),*bands[theme]])
+        grid=self.table(scored,[149,36,40,40,42,40,51],size=8,padding=1.5)
+        grid.spaceAfter=3
+        method=('Use the first matching band from the left. Debt cover is net operating income divided by debt service. '
+                'Cash purchases score 1 for both debt measures. Rent loss includes voids and rent-free periods. '
+                'Budget bands use the share of unpriced cost lines. £0 counts as priced. '
+                'Environment shows EPC above river/sea flood risk. Both are required and the higher score applies. '
+                'Overall risk averages the rated themes (minimum three), rounded to one decimal.')
+        if rated<len(rows):method+=f' {rated} of {len(rows)} rated. N/R means evidence is missing.'
+        return [title,grid,self.paragraph(method,8,kind=None,space=4)]
+
     def chart(self,kind,title,labels,values,height=130,note='',unit='money'):
         if not values or any(value is None for value in values):return None
         import re
@@ -70,17 +98,21 @@ class Layout:
                      [self.editor.text(label,'label') if not re.search(r'\d',str(label)) else str(label) for label in labels],
                      values,height,note,unit,self.editor.style['font_family'],self.accent)
 
+    def detail_chart(self,chart_type,*data):
+        return chart_type(self.editor.text(chart_type.heading,'heading'),*data,
+                          font=self.editor.style['font_family'],accent=self.accent)
+
     def prose(self,item):return self.paragraph(item['text']+' ['+', '.join(item['source_ids'])+']',kind=None)
 
-    def table(self,rows,widths,size=8.5,padding=4):
+    def table(self,rows,widths,size=8.5,padding=4,left_columns=(0,)):
         cells=[[self.paragraph(v,size,'label' if i==0 or j==0 else None,i==0 or str(row[0])=='Total',0) if not isinstance(v,Flowable) else v
                 for j,v in enumerate(row)] for i,row in enumerate(rows)]
         import copy
         for i,row in enumerate(cells):
             for j,cell in enumerate(row):
-                if isinstance(cell,Paragraph) and i>0:
+                if isinstance(cell,Paragraph):
                     cell.style=copy.copy(cell.style)
-                    if j and numeric_cell(rows[i][j]):cell.style.alignment=2
+                    cell.style.alignment=0 if j in left_columns else 1
                     value=str(rows[i][j])
                     if value=='FAIL' or value.startswith(('£-','-£','−£')) or (value.startswith(('-', '−')) and numeric_cell(value) and not value.endswith('%')):
                         cell.style.textColor=RED
@@ -120,7 +152,7 @@ class Layout:
         cells=[]
         for row in result:
             cells.append([Stack(cell) if isinstance(cell,list) else cell for cell in row])
-        return self.table(cells,[160,68,36,66,72,136],8.2,2.5)
+        return self.table(cells,[160,68,36,66,72,136],8.2,2.5,left_columns=(0,5))
 
     def page_header(self,title,subtitle):
         density=self.density
@@ -136,7 +168,7 @@ class Layout:
             sub.style.textColor=MUTED
             sub=Paragraph(sub.text,sub.style)
         sub_height=sub.wrap(self.width,1000)[1] if sub else 0
-        subtitle_top=min(A4[1]-88,A4[1]-55-title_height-5.5)
+        subtitle_top=min(self.page_size[1]-88,self.page_size[1]-55-title_height-5.5)
         body_top=min(self.body_top,subtitle_top-sub_height-12)
         self.density=density
         return titlep,title_height,sub,sub_height,subtitle_top,body_top
@@ -152,34 +184,52 @@ class Layout:
             if height>body_top-self.bottom:
                 raise ValueError('Report page %s (%s) needs shorter wording: %.0f points exceeds the fixed ten-page layout. No text was cut.' % (canonical,title,height))
             prepared.append((canonical,titlep,title_height,sub,sub_height,subtitle_top,body_top,story))
-        stream=io.BytesIO();pdf=canvas.Canvas(stream,pagesize=A4)
+        stream=io.BytesIO();pdf=canvas.Canvas(stream,pagesize=self.page_size)
         pdf.setTitle('Property investment screening - '+self.record['inputs']['property']['address'])
         pdf.setAuthor('Lacewing Analytics')
         for number,(canonical,titlep,title_height,sub,sub_height,subtitle_top,body_top,story) in enumerate(prepared,1):
             if number>1:pdf.showPage()
             self.editor.page=canonical
-            branding.page_background(pdf,A4[0],A4[1],header_height=42)
-            pdf.setFillColor(GREEN);pdf.rect(0,0,12,A4[1]-42,fill=1,stroke=0)
-            branding.header_logo(pdf,63,A4[1]-26)
+            width,height=self.page_size
+            branding.page_background(pdf,width,height,header_height=42)
+            pdf.setFillColor(GREEN);pdf.rect(0,0,12,height-42,fill=1,stroke=0)
+            branding.header_logo(pdf,63,height-26)
             pdf.setFillColor(GOLD);pdf.setFont(branding.HEADING,15.75)
-            pdf.drawString(63,A4[1]-26.25,'Lacewing Analytics')
+            pdf.drawString(63,height-26.25,'Lacewing Analytics')
             pdf.setFillColor(colors.HexColor(branding.IVORY))
             pdf.setFont(self.editor.style['font_family'],7.125)
             label='DEMO / FICTIONAL' if self.record['mode']=='demo' else 'REVIEWED' if final else 'DRAFT / FOR REVIEW'
-            pdf.drawRightString(A4[0]-28.5,A4[1]-24,label)
-            titlep.drawOn(pdf,28.5,A4[1]-55-title_height)
+            pdf.drawRightString(width-28.5,height-24,label)
+            titlep.drawOn(pdf,28.5,height-55-title_height)
             if sub:sub.drawOn(pdf,28.5,subtitle_top-sub_height)
             y=body_top
             for item in story:
                 _,height=item.wrap(self.width,y-self.bottom);item.drawOn(pdf,28.5,y-height);y-=height+item.getSpaceAfter()
             pdf.setFillColor(colors.HexColor(branding.MUTED))
             pdf.setFont(self.editor.style['font_family'],6.75);pdf.drawString(28.5,18.4,self.record['id'][:10]+' · r'+str(self.record['revision'])+' · '+self.as_of[:10])
-            pdf.drawCentredString(A4[0]/2,18.4,'The Signature Edition')
+            pdf.drawCentredString(width/2,18.4,'The Signature Edition')
             pdf.setFillColor(self.ink);pdf.setFont(self.editor.style['font_family'],10.5)
-            pdf.drawRightString(A4[0]-28.5,16.9,str(number)+' / 10')
+            pdf.drawRightString(width-28.5,16.9,str(number)+' / 10')
         pdf.save();Path(path).write_bytes(stream.getvalue())
         self.record['report_citations']=self.citations.used
-        return {'page_count':len(pages),'condensed':False,'layout_version':5,'report_style':'signature','minimum_font_size':self.minimum_font}
+        return {'page_count':len(pages),'condensed':False,'layout_version':LAYOUT_VERSION,'report_style':'signature','minimum_font_size':self.minimum_font}
+
+
+def monthly_cash_table(model):
+    months = model["monthly"][:12]
+    columns = [("Rent due", "scheduled_rent"), ("Rent lost", "lost_rent"),
+               ("Running costs", "operating_costs"), ("Mortgage", "debt_payment"),
+               ("Before tax", "cashflow_before_tax"), ("Tax budget", "tax_budget"),
+               ("Cash left*", "cashflow")]
+    rows = [["Month", *[str(i) for i in range(1,len(months)+1)], "Total"]]
+    for label,key in columns:
+        if key=="tax_budget" and model["effective_assumptions"]["annual_tax_budget"] is None:
+            values = ["—"]*(len(months)+1)
+        else:
+            amounts = [r[key] for r in months]
+            values = [f"{value:,.0f}" for value in [*amounts,sum(amounts)]]
+        rows.append([label,*values])
+    return rows
 
 
 def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
@@ -188,7 +238,9 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
     from .comparisons import maps_url
     from .internal_review import investigative
     m=record['analysis'];v=m['metrics'];a=m['effective_assumptions'];p=m.get('effective_property',record['inputs']['property'])
-    e=record['evidence'];n=record['narrative']['content'];investor=record['inputs']['investor'];L=Layout(record,editor,as_of);W=L.width
+    e=record['evidence'];n=record['narrative']['content'];investor=record['inputs']['investor'];L=Layout(record,editor,as_of)
+    # Relative column weights shared by full-width tables and narrower panels.
+    W=538
     commercial=is_commercial(record['inputs'])
     pages=[]
     def add(number,title,subtitle,build):
@@ -201,7 +253,7 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
         for factor in factors:
             L.density=base*factor
             story=build()
-            height=sum(item.wrap(W,10000)[1]+item.getSpaceAfter() for item in story)
+            height=sum(item.wrap(L.width,10000)[1]+item.getSpaceAfter() for item in story)
             if height<=body_top-L.bottom:break
         pages.append((number,title,subtitle,story))
     span=lambda values:gbp(values[0])+'–'+gbp(values[1]) if values else 'Not established'
@@ -273,8 +325,24 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
         price_title.style.textColor=GOLD;price_text.style.textColor=PAPER
         price_title=Paragraph(price_title.text,price_title.style)
         price_text=Paragraph(price_text.text,price_text.style)
-        photograph=Photograph(folder/cover['filename'] if cover else None,W,519)
-        story=[Cover(prepared,address,Stack([price_title,price_text]),photograph),Columns(left,right)]
+        target=a['min_net_yield_pct']
+        actual=v['net_yield_on_cost_pct']
+        basis=m['purchase_guidance']['target_basis']['min_net_yield_pct']
+        comparison=L.chart('yields','Net yield on total cost',['Modelled yield','Target yield'],
+                           [actual,target],94,unit='percent')
+        if comparison:
+            gap=round(actual-target,2)
+            difference='On target' if gap==0 else f"{abs(gap):.2f} percentage points {'above' if gap>0 else 'below'} target"
+            yield_note=L.paragraph(difference+' · '+basis,8,kind=None)
+            yield_info=[comparison]
+        else:
+            yield_note=L.paragraph('Target yield '+pct(target)+' · '+basis+
+                                   '. Modelled net yield on total cost: '+pct(actual)+'.',9,kind=None)
+            yield_info=[]
+        yield_note.style.textColor=PAPER
+        yield_info.append(Paragraph(yield_note.text,yield_note.style))
+        photograph=Photograph(folder/cover['filename'] if cover else None,L.width,295)
+        story=[Cover(prepared,address,Stack([price_title,price_text,*yield_info]),photograph,height=295),Columns(left,right)]
         if cover:story.append(L.paragraph(cover.get('caption','')+' | '+cover.get('source',''),8))
         return story
     add(1,'Property screening','',introduction)
@@ -295,7 +363,9 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
         chart=L.chart('yields','Rental returns · three different measures',['Gross yield','Net yield on cost','Cash-on-cash'],
                       [v['gross_yield_pct'],v['net_yield_on_cost_pct'],v['cash_on_cash_pct']],140,
                       'Percentages use the distinct calculation bases in the table below.','percent')
-        return ([chart] if chart else [])+[Columns([story[0]],Stack(story[1:4],colors.HexColor(branding.TINT),9),ratio=.48)]+story[4:]
+        story.extend([L.paragraph(m['price_growth_basis']+'. '+m['rent_growth_basis']+'.',8.5),L.prose(n['growth_conclusion'])])
+        return [Columns(([chart] if chart else [])+[story[0],story[4]],
+                        [Stack(story[1:4],colors.HexColor(branding.TINT),9),*story[5:]],ratio=.49)]
     add(2,'Returns and growth','Rental yield, capital growth and total investment return are different measures.',returns)
 
     def purchase():
@@ -329,7 +399,8 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
                              'refurbishment including contingency':'Works'}.get(label,label) for value,label in purchase_parts],
                            [value for value,label in purchase_parts],102,
                            'Purchase price, tax and fees; the cash reserve is separate.')
-        return [Columns([story[0]],story[1:4],ratio=.51)]+([cost_chart] if cost_chart else [])+story[4:]
+        guidance=next(i for i,item in enumerate(story) if isinstance(item,ResponsiveTable) and i>0)-1
+        return [Columns(story[:guidance]+([cost_chart] if cost_chart else []),story[guidance:],ratio=.47)]
     add(3,'Purchase costs and bidding','Market evidence and the price needed to meet financial targets are separate.',purchase)
 
     def cash():
@@ -337,28 +408,30 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
             return [L.heading('Financial assessment incomplete'),L.paragraph('Unavailable inputs: '+', '.join(m.get('missing',[]))+'. Known facts and independent calculations are retained. Dependent projections are unavailable.'),
                     table([['Known cash-flow input','Amount'],['Monthly rent',gbp(v['monthly_rent'])],['Stabilised operating income / year',gbp(v['stabilised_noi'])],['Monthly debt payment',gbp(v['monthly_debt_payment'])],['Monthly cash before tax',gbp(v['monthly_cashflow_before_tax'])]])]
         annual=next((h['annual'] for h in m['horizons'] if h['available'] and h['years']==10),m['annual'])
-        keys=['scheduled_rent','lost_rent','operating_costs','debt_payment','cashflow_before_tax','tax_budget','cashflow']
-        monthly_rows=[['Month','Rent due','Rent lost','Running costs','Mortgage','Before tax','Tax budget','Cash left*']]
-        for i,row in enumerate(m['monthly'][:12],1):
-            monthly_rows.append([str(i)]+['—' if key=='tax_budget' and a['annual_tax_budget'] is None else '{:,.0f}'.format(row[key]) for key in keys])
-        monthly_rows.append(['Total']+['—' if key=='tax_budget' and a['annual_tax_budget'] is None else '{:,.0f}'.format(sum(row[key] for row in m['monthly'][:12])) for key in keys])
+        monthly_rows=monthly_cash_table(m)
         foot='*Income tax not modelled (—); cash left is BEFORE income tax.' if a['annual_tax_budget'] is None else '*Cash left deducts the supplied tax budget; it is not a tax assessment.'
         if commercial:
             foot+=' VAT recovery: '+gbp(v.get('recoverable_purchase_vat'))+' in month '+str(a.get('vat_recovery_month') or 'not supplied')+'; credited once in cash left. Business rates are included in running costs.'
         annual_chart=L.chart('cash',str(len(annual)).capitalize()+'-year annual cash-flow scenario' if len(annual)!=10 else 'Ten-year annual cash-flow scenario',
-                             [str(row['year']) for row in annual],[row['cashflow_before_tax'] for row in annual],144,
+                             [str(row['year']) for row in annual],[row['cashflow_before_tax'] for row in annual],112,
                              'Before income tax; modelled figures, not a forecast.')
         label='DEMO / FICTIONAL' if record['mode']=='demo' else 'Reviewed' if record.get('approval') else 'DRAFT'
         monthly_heading=Columns([L.heading('First-year cash flow | GBP')],
                                 [L.paragraph(label+' | revision '+str(record['revision'])+' | '+p['postcode'],7,kind=None,space=0)],ratio=.66)
         monthly_heading.spaceAfter=0
-        story=([annual_chart] if annual_chart else [])+[monthly_heading,
-               table(monthly_rows,[40,65,60,82,70,70,68,70],size=7.5,padding=1.4),
-               L.paragraph(foot,7.8,kind=None,space=3),
-               L.paragraph('Amounts rounded for display. Initial acquisition cash is shown separately. Full precision is in the CSV / JSON.',7.5,kind=None,space=5),
-               table([['Year','Rent received','Running costs','Debt service','Cash before tax','Projected equity']]+[[r['year'],gbp(r['collected_rent']),gbp(r['operating_costs']),gbp(r['interest']+r['principal']),gbp(r['cashflow_before_tax']),gbp(r['property_value']-r['loan_balance'])] for r in annual], [30,91,91,91,91,W-394],padding=3),
-               L.paragraph('Projected equity is the year-end property value less the outstanding mortgage, before selling costs and tax. Property growth is a scenario; equity is not rental cash flow. [model, assumptions]',8.5),
-               L.paragraph('Base vacancy: '+pct(a['void_pct'])+' plus '+str(a['initial_void_months'])+' initial empty months. The CSV contains full monthly schedules for each ownership period; income tax is excluded unless a budget was supplied. [assumptions, model]',8.5)]
+        annual_rows=[['Year',*[str(r['year']) for r in annual]]]
+        for label,amounts in [
+            ('Rent received',[r['collected_rent'] for r in annual]),
+            ('Running costs',[r['operating_costs'] for r in annual]),
+            ('Debt service',[r['interest']+r['principal'] for r in annual]),
+            ('Cash before tax',[r['cashflow_before_tax'] for r in annual]),
+            ('Projected equity',[r['property_value']-r['loan_balance'] for r in annual])]:
+            annual_rows.append([label,*[gbp(value) for value in amounts]])
+        tables=[monthly_heading,table(monthly_rows,[94]+[52]*(len(monthly_rows[0])-1),size=8,padding=2),
+                L.paragraph(foot+' Amounts rounded to whole pounds. Full precision in the CSV.',8),
+                L.heading('Annual projection | GBP'),table(annual_rows,[100]+[66]*len(annual),size=8,padding=2)]
+        story=[L.paragraph('Projected equity is the year-end property value less the outstanding mortgage, before selling costs and tax. [model, assumptions]',8.5),
+               L.paragraph('Base vacancy: '+pct(a['void_pct'])+' plus '+str(a['initial_void_months'])+' initial empty months. The CSV contains full monthly schedules for each ownership period. [assumptions, model]',8.5)]
         if a['financing']=='cash':story.append(L.paragraph('Cash purchase: no mortgage payments.'))
         else:
             assumed=record['inputs'].get('input_provenance',{}).get('assumptions.mortgage_term_years',{}).get('basis','').startswith('Illustrative default')
@@ -368,7 +441,12 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
                 reset=a.get('rate_after_fix_pct') if a.get('rate_after_fix_pct') is not None else a['interest_rate_pct']+a['rate_stress_pp']
                 story.append(L.paragraph('After the '+str(a['fixed_rate_years'])+'-year fix, the projection uses '+pct(reset)+'. Repayment borrowing is recalculated over the remaining term; refinancing fees/terms are unconfirmed. [assumptions, model]',8.5))
             else:story.append(L.paragraph('No fixed-rate expiry is known. The base projection holds the initial rate constant; the downside tests show rate-change scenarios.',8.5))
-        return story
+        year_one=m['monthly'][:12]
+        income=L.chart('stacked','First-year scheduled rent',['Rent collected','Rent lost'],
+                       [sum(row['collected_rent'] for row in year_one),sum(row['lost_rent'] for row in year_one)],
+                       112,'Modelled rent received and forgone in year one.')
+        charts=Columns([annual_chart] if annual_chart else [],[income],ratio=.52,gap=8)
+        return tables+[Columns(charts,story,ratio=.64)]
     add(4,'Cash flow and financing','First-year monthly cash flow and ten-year annual projection, before income tax.',cash)
 
     def stress():
@@ -379,7 +457,33 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
             if s['rate_change_pp']:label+='; rate +'+str(s['rate_change_pp'])+'pp'
             if s['cost_change_pct']:label+='; costs +'+str(s['cost_change_pct'])+'%'
             rows.append([label,gbp(s['monthly_rent']),pct(s['interest_rate_pct']),pct(s['void_pct']),gbp(s['monthly_cashflow'])])
-        story=[table(rows,[197,85,60,60,W-402]),L.prose(n['stress_conclusion'])]
+        scenarios={s['name']:s for s in m['scenarios'] if s.get('monthly_cashflow') is not None}
+        base=scenarios.get('Base')
+        individual=[s for key,s in scenarios.items() if key not in ('Base','Combined downside')]
+        authored=n['stress_conclusion']
+        if record['narrative'].get('provider')!='template' and len(authored['text'].split())<=40:
+            takeaway=L.prose(authored)
+        elif base and individual:
+            worst=min(individual,key=lambda case:case['monthly_cashflow'])
+            def monthly_position(value):
+                if not value:return 'break-even cash flow'
+                return 'a monthly '+('shortfall' if value<0 else 'surplus')+' of '+gbp(abs(value))
+            line='The base case shows '+monthly_position(base['monthly_cashflow'])+'. '
+            if worst['monthly_cashflow']<base['monthly_cashflow']:
+                change=worst['name']
+                if worst['rate_change_pp']:
+                    change='Borrowing at '+pct(worst['interest_rate_pct'])
+                elif worst['rent_change_pct']:
+                    change='A rent change of '+pct(worst['rent_change_pct'])
+                elif worst['cost_change_pct']:
+                    change='An operating cost change of '+pct(worst['cost_change_pct'])
+                line+=change+' has the largest individual impact, producing '+monthly_position(worst['monthly_cashflow'])+'.'
+            else:
+                line+='None of the individual tests reduces monthly cash flow.'
+            takeaway=L.paragraph(line+' [model]',10)
+        else:
+            takeaway=L.prose(n['stress_conclusion'])
+        story=[table(rows,[197,85,60,60,W-402]),takeaway]
         if v['loan']:
             coverage=m['interest_coverage']
             story += [L.heading('Interest-rate comparisons'),table([['Rate','Mortgage / month','Cash before tax / month']]+[[pct(s['rate_pct']),gbp(s['monthly_payment']),gbp(s['monthly_cashflow'])] for s in m['rate_comparisons']],[110,190,238],size=7.8),
@@ -389,10 +493,9 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
             rows.append([str(h['years'])+' years',gbp(h.get('rental_income')),gbp(h.get('rental_cashflow')),gbp(h.get('exit',{}).get('total_profit'))])
         story += [L.heading('Ownership comparison'),table(rows,[120,140,140,138],size=7.5),L.paragraph('Profit includes rental cash and net sale proceeds after recovering initial investment. Unbudgeted income/disposal taxes are excluded. Interest-only periods beyond the loan term require known refinancing terms. [model]',8.5)]
         chart=L.chart('horizontal','Monthly cash before income tax · downside scenarios',
-                      [s['name'] for s in m['scenarios']],[s['monthly_cashflow'] for s in m['scenarios']],168,
-                      'Each bar runs from its scenario value to zero.')
-        comparisons=Columns(story[2:5],story[5:],ratio=.45) if v['loan'] else Stack(story[2:])
-        return ([chart] if chart else [])+story[:2]+[comparisons]
+                      [s['name'] for s in m['scenarios']],[s['monthly_cashflow'] for s in m['scenarios']],150,
+                      '')
+        return [Columns(([chart] if chart else [])+[takeaway,story[0]],story[2:],ratio=.54)]
     add(5,'Downside tests and ownership','Changes are quantified; these are scenarios rather than lender offers or forecasts.',stress)
 
     def property_page():
@@ -428,7 +531,7 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
         notes_count=len(story)
         if gallery or not final:
             photos=list(gallery) if final else list(gallery)+[None]*(10-len(gallery))
-            columns=5;cell=W/columns;grid=[]
+            columns=5;cell=(L.width*.53-20)/columns;grid=[]
             for offset in range(0,len(photos),columns):
                 row=[]
                 for idx,photo in enumerate(photos[offset:offset+columns],offset+1):
@@ -440,8 +543,9 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
             if gallery:
                 credits=list(dict.fromkeys(photo.get('source') or 'Uploaded by analyst' for photo in gallery))
                 story.append(L.paragraph('Photo sources: '+'; '.join(credits)+'.',8))
+        story.append(L.detail_chart(SiteCheckChart,context['facts']))
         if p.get('listing_url'):story.append(L.linked('Open the supplied property listing',p['listing_url']))
-        return [Columns([story[0]],Stack(story[1:notes_count],colors.HexColor(branding.TINT),9),ratio=.6)]+story[notes_count:]
+        return [Columns(story[:notes_count],story[notes_count:],ratio=.46)]
     add(6,'Property facts and checks','Provider observations require a matched address; unresolved checks remain explicit.',property_page)
 
     def market():
@@ -460,7 +564,15 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
                    ['Explicit reletting',('After '+str(a['reletting_void_months'])+' months; '+gbp(a['reletting_annual_rent'])+' / year') if a.get('reletting_void_months') is not None and a.get('reletting_annual_rent') is not None else 'None supplied; rent stops at break / expiry']]
             story=[L.heading('Quoting rents — annual area context'),table(rows),L.paragraph('Quoting rents describe advertised area stock, not the subject lease or achieved rent. Commercial rent and capitalisation estimates require compatible use, size and measurement basis; capitalisation is not completed-sale evidence. [rents-commercial, valuation-commercial-rent, valuation-commercial-sale]',8.5),
                    L.heading('Tenant lease and reletting schedule'),table(terms),L.paragraph('The earliest supplied break is assumed exercised. Income stops at break or expiry unless both a reletting delay and annual rent are supplied. A contractual review is one priced step; no annual rent inflation is applied. Verify tenant covenant and actual lease terms. [assumptions, model]',8.5)]
-            return story
+            annual=next((h['annual'] for h in m['horizons'] if h['available'] and h['years']==10),m['annual'])
+            events=[]
+            for key,label in [('rent_review_month','Rent review'),('break_month','Tenant break'),('lease_remaining_months','Lease term remaining')]:
+                if a.get(key) is not None:events.append(label+': '+str(a[key])+' months')
+            chart=L.chart('cash','Lease income received by year',[str(y['year']) for y in annual],
+                          [y['collected_rent'] for y in annual],144,'. '.join(events))
+            asking=comparison_summary(record['inputs'],e,'asking',L.today)['candidates']
+            asking_panel=[L.heading('Commercial asking prices'),L.comparisons(asking,'asking') if asking else L.paragraph('No usable commercial asking-price comparisons established.')]
+            return [Columns(story[:3]+([chart] if chart else []),story[3:]+asking_panel,ratio=.43)]
         history=property_history(record)
         rows=[['Subject sale date','Recorded price','Source']]+[[r['date'],gbp(r['amount']),L.linked('Recorded transaction',r.get('source_url'))] for r in history[:5]]
         story=[L.heading('This property’s sale history'),table(rows,[145,155,238]) if history else L.paragraph('No exact-match sale history established.')]
@@ -471,27 +583,26 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
         activity=L.paragraph('Nearby activity around '+p['postcode']+': '+' | '.join(indicators)+'. These describe the area, not this property’s letting time or vacancy. [demand, demand-rent]',8.5)
         chart=L.chart('line','Local historical prices (GBP)',[row['month'] for row in m['local_growth']],
                       [row['value'] for row in m['local_growth']],178,'Area prices; not a valuation of this property.')
-        story=([chart] if chart else [])+[Columns(history_story,[activity],ratio=.47)]
+        story=[]
         rows=comparison_summary(record['inputs'],e,'asking',L.today)['candidates']
         story += [L.heading('Top five asking-price comparisons'),L.comparisons(rows,'asking') if rows else L.paragraph('Provider and web research did not establish usable asking-price candidates.'),
                   L.paragraph('Showing '+str(min(5,len(rows)))+' of '+str(len(rows))+' candidates. Asking prices are not achieved sales. “Match gaps” identify incompatible or unverified facts; unknowns are shown as —. Address links open Google Maps; numbered sources retain the original evidence. Street-only adverts have no verified house identity.',8.5)]
         planning=m['property_context']['planning']
         if planning['requested']:story.append(L.paragraph('Nearby planning search: '+str(len(planning['rows']))+' records returned. This limited area search does not establish permission for the proposed works. [planning-applications]',8.5))
-        return story
+        return [Columns(([chart] if chart else [])+history_story+[activity],story,ratio=.39)]
     add(7,'Commercial rents and tenant lease' if commercial else 'Sale history and nearby market','Quoting-rent context and contractual income scenarios.' if commercial else 'The subject’s history, area activity and advertised asking prices are distinct evidence.',market)
 
     def comparisons():
+        price_test=L.detail_chart(SalePriceChart,v['purchase_price'],m['purchase_guidance']['all_targets_price_ceiling'],m['sales_evidence'])
         if commercial:
             rent=m['rental_evidence'];sold=m['sales_evidence']
-            asking=comparison_summary(record['inputs'],e,'asking',L.today)['candidates']
             story=[L.paragraph('Subject rent: '+gbp(v.get('annual_rent'))+' / year; '+gbp(v['monthly_rent'])+' / month, excluding pass-through VAT. '+m['rent_basis']+'. [inputs, assumptions, model]',8.5),
                    L.heading('Advertised unit rents — monthly equivalent'),L.comparisons(rent['candidates'],'rent') if rent['candidates'] else L.paragraph('No usable commercial rental comparisons established.'),
                    L.paragraph('Match subtype, NIA/GIA basis, size, location, lease terms and VAT basis. Quoted rents are not achieved rents; per-square-foot quotations are not total unit rent. Unknown lease terms remain unknown. [assumptions]',8.5),
                    *([] if investigative(n['rent_conclusion']) else [L.prose(n['rent_conclusion'])]),
-                   L.heading('Commercial asking prices'),L.comparisons(asking,'asking') if asking else L.paragraph('No usable commercial asking-price comparisons established.'),
                    L.heading('Completed commercial sales'),L.comparisons(sold['candidates'],'sold') if sold['candidates'] else L.paragraph('No compatible completed commercial sales established.'),
                    L.paragraph('Capitalised quoting-rent estimates are indicative references, not completed-sale evidence. Review tenant covenant, lease duration, breaks, repairing obligations and vacant-possession assumptions before relying on values. [valuation-commercial-sale, assumptions]',8.5)]
-            return story
+            return [story[0],Columns(story[1:-3],story[-3:]+[price_test])]
         sample=m['market_context']['rent_sample'];bounds=sample['range_80'];rent=m['rental_evidence'];sold=m['sales_evidence']
         detail='Rent used: '+gbp(v['monthly_rent'])+'/month. '+m['rent_basis']+'. '
         if sample['count'] is not None:
@@ -503,38 +614,43 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
                *([] if investigative(n['rent_conclusion']) else [L.prose(n['rent_conclusion'])]),L.heading('Top five completed sales — last 18 months'),
                L.comparisons(sold['candidates'],'sold') if sold['candidates'] else L.paragraph('No usable completed-sale candidates established.'),
                L.paragraph('Sale window '+months_ago(18,L.today).isoformat()+'–'+L.as_of[:10]+'. Matched sales: '+str(sold['count'])+'; supported range '+span(sold['range'])+'. A range requires at least three dated, compatible properties. “Match gaps” are differences or unknowns, not approved adjustments.',8.5)]
-        charts=[]
-        for data,title in [(rent,'Advertised rents / month'),(sold,'Completed-sale prices')]:
+        split=4+int(not investigative(n['rent_conclusion']))
+        sections=[story[1:split],story[split:]]
+        for section,data,title in zip(sections,(rent,sold),('Advertised rents / month','Completed-sale prices')):
             candidates=data['candidates'][:5]
             chart=L.chart('evidence',title,[gbp(row['amount']).replace('.00','') for row in candidates],
-                          [row['amount'] for row in candidates],98,'Same order as the evidence rows.')
-            if chart:charts.append(chart)
-        if charts:
-            index=4+int(not investigative(n['rent_conclusion']))
-            story.insert(index,Columns([charts[0]],[charts[1]]) if len(charts)==2 else charts[0])
-        return story
+                          [row['amount'] for row in candidates],78,'Same order as the evidence rows.')
+            if chart:section.append(chart)
+        sections[1].append(price_test)
+        return [story[0],Columns(*sections,ratio=.54)]
     add(8,'Rental and completed-sale evidence','Up to five candidates per category; sources are linked and unknown facts are retained.',comparisons)
 
     def conclusion():
-        story=[table([['Financial test','Target','Result','Assessment']]+[[t['label'],pct(t['target']) if t['unit']=='%' else gbp(t['target']),pct(t['actual']) if t['unit']=='%' else gbp(t['actual']),'Unavailable' if t['passes'] is None else 'PASS' if t['passes'] else 'FAIL'] for t in m['tests']],[220,95,95,W-410]),
-               L.paragraph('Target sources — net yield: '+m['purchase_guidance']['target_basis']['min_net_yield_pct']+'; monthly cash flow: '+m['purchase_guidance']['target_basis']['min_monthly_cashflow']+'. These are configured screening targets, not a universal standard.',8.5),L.heading('Base-case observations')]
+        target_basis=m['purchase_guidance']['target_basis']
+        yield_basis=target_basis['min_net_yield_pct']
+        cash_basis=target_basis['min_monthly_cashflow']
+        target_sources=('Source for both targets: '+yield_basis if yield_basis==cash_basis else
+                        'Target sources — net yield: '+yield_basis+'; monthly cash flow: '+cash_basis)
+        story=[table([['Financial test','Target','Result','Assessment']]+[[t['label'],pct(t['target']) if t['unit']=='%' else gbp(t['target']),pct(t['actual']) if t['unit']=='%' else gbp(t['actual']),'Unavailable' if t['passes'] is None else 'PASS' if t['passes'] else 'FAIL'] for t in m['tests']],[220,95,95,W-410],padding=2),
+               L.paragraph(target_sources+'.',8.5),L.heading('Base-case observations')]
         story += [L.prose(item) for item in n['strengths'] if not investigative(item)]
-        risk_start=len(story)
-        story += [L.heading('Risks and qualifications')]+[L.prose(item) for item in n['risks']]
+        tests=story[:2]
+        observations=story[2:] if len(story)>3 else []
+        scorecard=L.risk_scorecard(scorecard_rows(m,p))
         funding=m['funding']
-        funding_start=len(story)
-        story += [L.heading('Funding information'),table([['Cash required / cash available',gbp(funding['cash_required'])+' / '+gbp(funding['cash_available'])],['Initial funding shortfall',gbp(funding.get('initial_shortfall'))],['Projected additional funding / total shortfall',gbp(funding['additional_cash_needed'])+' / '+gbp(funding['shortfall'])]],widths=[205,333],size=8,padding=3),
-                  L.paragraph('Funding is separate from the yield and cash-flow tests. Unknown charges are excluded; returns remain conditional on the supplied rent, property facts and cost allowances. [model, assumptions]',8.5),
-                  L.paragraph(m['price_growth_basis']+'. '+m['rent_growth_basis']+'. Growth is a scenario, not a forecast.',8.5),L.prose(n['growth_conclusion'])]
-        if not m['available']:story.append(L.paragraph('Dependent figures are unavailable: '+', '.join(m['missing'])+'.'))
-        # Both narratives retain their original page and all of their citations.
+        funding_panel=[L.heading('Funding information'),table([['Funding measure','Amount'],['Cash required / cash available',gbp(funding['cash_required'])+' / '+gbp(funding['cash_available'])],['Initial funding shortfall',gbp(funding.get('initial_shortfall'))],['Extra funding / total shortfall',gbp(funding['additional_cash_needed'])+' / '+gbp(funding['shortfall'])]],widths=[205,333],size=8,padding=2)]
         chart=L.chart('stacked',str(a['holding_years'])+'-year funding shortfall · '+gbp(funding['shortfall']),
-                      ['Initial shortfall','Additional funding'],
+                      ['Initial shortfall','Additional funding after reserve'],
                       [funding.get('initial_shortfall'),max(0,funding['shortfall']-funding.get('initial_shortfall',0))]
                       if funding['shortfall'] is not None and funding.get('initial_shortfall') is not None else [],
-                      108,'Initial gap plus projected unfunded cash needs beyond the reserve.')
-        left=story[2:risk_start]+story[funding_start:funding_start+3]+([chart] if chart else [])
-        return story[:2]+[Columns(left,story[risk_start:funding_start],ratio=.43)]+story[funding_start+3:]
+                      50)
+        left=tests+scorecard+funding_panel
+        right=([L.heading('Property-specific qualifications')]+[L.prose(item) for item in n['risks']] if n['risks'] else [])+observations
+        if chart and funding['shortfall']>0:right.append(chart)
+        if not m['available']:right.append(L.paragraph('Dependent figures are unavailable: '+', '.join(m['missing'])+'.'))
+        columns=Columns(left,right,ratio=.43)
+        columns.spaceAfter=0
+        return [columns]
     add(9,'Investment conclusion','AI reasoning from the supplied figures and cited evidence; material uncertainty is preserved.',conclusion)
 
     def costs():
@@ -559,7 +675,7 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
             if cost['annual'] is not None and cost['basis'].startswith('Fallback'):basis='Fallback; confirm'
             description=cost['includes'] if cost['key'] in ('management_pct','maintenance_pct') else scope[cost['key']]
             rows.append([cost['label']+'\n'+basis,('Unknown' if cost['annual'] is None else gbp(cost['annual'])+' / '+gbp(cost['monthly'])),description])
-        story=[table(rows,[139,116,W-255],size=8.2,padding=3),L.paragraph('Unknown commercial budgets are excluded, not assumed free. Confirm landlord costs during vacancy, tenant recoveries and irrecoverable VAT. Service-charge and works inclusions must be reconciled; rates relief uses only supplied months. [assumptions, tax-rates]' if commercial else 'Unknown budgets are excluded, not assumed free. Safety/compliance includes recurring gas/electrical checks and alarm provision; upfront safety is separate on page 3. Service-charge and works inclusions must be reconciled. [assumptions, safety-gov]',8.2),L.heading('Effective assumptions and basis')]
+        story=[table(rows,[139,116,W-255],size=8.2,padding=3,left_columns=(0,2)),L.paragraph('Unknown commercial budgets are excluded, not assumed free. Confirm landlord costs during vacancy, tenant recoveries and irrecoverable VAT. Service-charge and works inclusions must be reconciled; rates relief uses only supplied months. [assumptions, tax-rates]' if commercial else 'Unknown budgets are excluded, not assumed free. Safety/compliance includes recurring gas/electrical checks and alarm provision; upfront safety is separate on page 3. Service-charge and works inclusions must be reconciled. [assumptions, safety-gov]',8.2),L.heading('Effective assumptions and basis')]
         defaults_rows=[['Model input','Effective value / basis']]
         for key,label in [('management_pct','Management incl. VAT'),('compliance','Recurring safety'),('safety_upfront','Upfront safety'),('maintenance_pct','Maintenance'),('void_pct','Vacancy'),('cost_growth_pct','Annual cost growth')]:
             value=pct(a[key]) if key.endswith('_pct') else gbp(a[key])
@@ -568,6 +684,7 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
         story.append(table(defaults_rows,[125,W-125],size=8,padding=2))
         from .tax_notes import tax_explanation
         story += [L.heading('Tax — '+a['buyer_type'].capitalize()+' ownership'),L.paragraph(tax_explanation(a),8.2)]
+        story.append(L.detail_chart(StampDutyChart,m['sdlt']))
         story.append(L.paragraph('Sources and Internal review are supplied separately. Full research and calculations remain in JSON. Contains HM Land Registry data © Crown copyright and database right '+L.as_of[:4]+' under the Open Government Licence v3.0.',8))
         labels={'management_pct':'Management','maintenance_pct':'Maintenance','insurance':'Insurance','compliance':'Safety',
                 'letting_fees':'Letting / renewal','void_cost_monthly':'Empty-period bills','regular_cleaning':'Regular cleaning',
@@ -576,7 +693,13 @@ def render_report(record,path,folder,editor,final,cashflow=None,as_of=None):
         known=[cost for cost in m['operating_costs'] if cost['annual'] is not None and cost['annual']>0]
         chart=L.chart('costs','Known annual running-cost budgets',[labels[cost['key']] for cost in known],
                       [cost['annual'] for cost in known],115,'Bars start at zero. Unknown budgets are excluded; £0 major works is only the stated allowance.')
-        return ([chart] if chart else [])+story[:2]+[Columns(story[2:4],story[4:],ratio=.52)]
+        left=story[:2]
+        if chart:
+            chart.spaceAfter=0
+            left.append(chart)
+        columns=Columns(left,story[2:],ratio=.57)
+        columns.spaceAfter=0
+        return [columns]
     add(10,'Running costs and assumptions','Stabilised first-year costs; financing, purchase costs and income tax are separate.',costs)
     L.density=1
     order=record.get('presentation',{}).get('page_order',list(range(1,11)))

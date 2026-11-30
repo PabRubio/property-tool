@@ -15,6 +15,75 @@ PHOTO = colors.HexColor('#e4ddcd')
 RED = colors.HexColor('#96362b')
 
 
+class RiskBadge(Flowable):
+    """Print the score as text on a tinted background, including in monochrome."""
+    colours = {
+        1: ('#c4e2ca', '#164e2e'),
+        2: ('#e1eab2', '#364616'),
+        3: ('#ffe29a', '#574000'),
+        4: ('#fac593', '#6a300b'),
+        5: ('#f3b8b7', '#761f26'),
+        None: ('#e6e2d8', '#44453e'),
+    }
+
+    def __init__(self, score, font, size, label=''):
+        super().__init__()
+        self.text = label + (f'{score}/5' if score is not None else 'N/R')
+        colour_band = int(score+.5) if score is not None else None
+        self.background, self.foreground = map(colors.HexColor,self.colours[colour_band])
+        self.font, self.size = font,size
+
+    def wrap(self, width, height):
+        self.width = width
+        self.height = self.size + 4
+        return width,self.height
+
+    def minWidth(self):
+        return stringWidth(self.text,self.font,self.size) + 8
+
+    def draw(self):
+        c = self.canv
+        width = self.minWidth()
+        if width > self.width + .1:
+            raise ValueError('Risk score exceeds its column in the fixed ten-page layout.')
+        c.setFillColor(self.background)
+        c.roundRect((self.width-width)/2,0,width,self.height,2,fill=1,stroke=0)
+        c.setFillColor(self.foreground)
+        c.setFont(self.font,self.size)
+        ascent,descent = getAscentDescent(self.font,self.size)
+        c.drawCentredString(self.width/2,(self.height-ascent-descent)/2,self.text)
+
+
+class ScorecardHeading(Flowable):
+    def __init__(self, heading, badge):
+        super().__init__()
+        self.heading,self.badge=heading,badge
+        self.spaceAfter=heading.getSpaceAfter()
+
+    def wrap(self,width,height):
+        gap=6
+        badge_width,badge_height=self.badge.wrap(self.badge.minWidth(),height)
+        if max(self.heading.minWidth(),badge_width)>width+.1:
+            raise ValueError('Risk scorecard heading exceeds its column in the fixed ten-page layout.')
+        text_width=width-badge_width-gap
+        if self.heading.minWidth()>text_width:
+            text_width=width
+        _,heading_height=self.heading.wrap(text_width,height)
+        last_line=self.heading.getActualLineWidths0()[-1]
+        self.badge_x=last_line+gap
+        self.heading_y=0
+        self.badge_y=(self.heading.style.leading-badge_height)/2
+        if self.badge_x+badge_width>width:
+            self.badge_x=self.badge_y=0
+            self.heading_y=badge_height+2
+        self.width,self.height=width,heading_height+self.heading_y
+        return self.width,self.height
+
+    def draw(self):
+        self.heading.drawOn(self.canv,0,self.heading_y)
+        self.badge.drawOn(self.canv,self.badge_x,self.badge_y)
+
+
 class Stack(Flowable):
     def __init__(self, items, background=None, padding=0):
         super().__init__()
@@ -72,6 +141,12 @@ class ResponsiveTable(Flowable):
 
     def wrap(self, width, height):
         widths = [width*w/sum(self.widths) for w in self.widths]
+        minimum=[max((cell.minWidth()+8 for cell in column if isinstance(cell,(Paragraph,RiskBadge))),default=8)
+                 for column in zip(*self.cells)]
+        deficit=sum(max(0,low-w) for low,w in zip(minimum,widths))
+        spare=sum(max(0,w-low) for low,w in zip(minimum,widths))
+        if deficit and spare>=deficit:
+            widths=[max(w,low)-max(0,w-low)*deficit/spare for w,low in zip(widths,minimum)]
         for row in self.cells:
             for cell,cell_width in zip(row,widths):
                 if isinstance(cell,Paragraph) and cell.minWidth()>cell_width-8+.1:
@@ -97,7 +172,7 @@ class Cover(Flowable):
     def __init__(self, introduction, address, price, photograph, height=519):
         super().__init__()
         self.introduction,self.address,self.price,self.photograph = introduction,address,price,photograph
-        self.height=height
+        self.preferred_height=height
         self.spaceAfter=15
 
     def wrap(self,width,height):
@@ -107,8 +182,7 @@ class Cover(Flowable):
         self.ih=self.introduction.wrap(inner,10000)[1]
         self.ah=self.address.wrap(inner,10000)[1]
         self.ph=self.price.wrap(inner,10000)[1]
-        if self.ih+self.ah+self.ph+60>self.height:
-            raise ValueError('Cover text exceeds the fixed ten-page layout. No text was cut.')
+        self.height=max(self.preferred_height,self.ih+self.ah+self.ph+60)
         self.photograph.width=width-self.left-16.5
         self.photograph.height=self.height
         return width,self.height
@@ -141,6 +215,10 @@ class Chart(Flowable):
             size=8 if self.kind=='horizontal' else 7.4 if self.kind=='stacked' else 9.5
             if self.kind in ('horizontal','stacked','yields') and any(stringWidth(str(label),self.font,size)>available for label in self.labels):
                 raise ValueError('Chart label exceeds its column in the fixed ten-page layout. No text was cut.')
+            if self.kind=='stacked' and self.height<=60 and not self.note:
+                for label,value in zip(self.labels,self.values):
+                    if stringWidth(label,self.font,size)+stringWidth(self.money(value),bold,8)+4>available:
+                        raise ValueError('Funding chart labels exceed their column in the fixed ten-page layout.')
         return width,self.height
 
     def label(self,x,y,text,size=8,align='left',bold=False,color=GREEN):
@@ -168,7 +246,7 @@ class Chart(Flowable):
         p.wrap(width,1000)
         return p
 
-    def draw(self):
+    def draw_frame(self):
         c=self.canv;w,h=self.width,self.height
         c.setFillColor(CHART);c.rect(0,0,w,h,fill=1,stroke=0)
         self.label(9,h-17,self.title,9.5,bold=True)
@@ -179,6 +257,11 @@ class Chart(Flowable):
             p=Paragraph(escape(self.note),ParagraphStyle('chart-note',fontName=self.font,fontSize=7.2,leading=9,textColor=MUTED))
             _,nh=p.wrap(w-18,100);p.drawOn(c,9,7)
         else:nh=0
+        return nh
+
+    def draw(self):
+        c=self.canv;w,h=self.width,self.height
+        nh=self.draw_frame()
         bottom=18+nh
         if not self.values:return
         if self.kind=='horizontal':
@@ -200,7 +283,8 @@ class Chart(Flowable):
             self.label(x1,bottom,self.money(hi,True),7,align='right',color=MUTED)
         elif self.kind=='stacked':
             total=sum(self.values)
-            y=h-45
+            compact=h<=60 and not self.note
+            y=h-32 if compact else h-45
             palette=[GREEN,self.accent,colors.HexColor('#6c8775'),colors.HexColor('#a8b8a2'),MUTED]
             x=9
             for i,value in enumerate(self.values):
@@ -210,8 +294,12 @@ class Chart(Flowable):
                 x+=size
             cell=(w-18)/len(self.values)
             for i,(label,value) in enumerate(zip(self.labels,self.values)):
-                self.label(9+i*cell,y-16,label,7.4,color=MUTED)
-                self.label(9+i*cell,y-32,self.money(value),8,bold=True)
+                if compact:
+                    self.label(9+i*cell,y-11,label,7.4,color=MUTED)
+                    self.label(9+(i+1)*cell-4,y-11,self.money(value),8,align='right',bold=True)
+                else:
+                    self.label(9+i*cell,y-16,label,7.4,color=MUTED)
+                    self.label(9+i*cell,y-32,self.money(value),8,bold=True)
         elif self.kind=='line':
             lo,hi=min(self.values),max(self.values)
             gap=(hi-lo)*.2 or max(1,abs(hi)*.05)
