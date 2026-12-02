@@ -22,7 +22,7 @@ def prepare_image(file):
         raise ValueError('Each photo must be 10 MB or smaller')
     try:
         with Image.open(io.BytesIO(raw)) as original:
-            if original.format not in ('JPEG', 'PNG', 'WEBP') or original.width * original.height > 25000000:
+            if original.format not in ('JPEG', 'PNG', 'WEBP') or original.width * original.height > 30000000:
                 raise ValueError('Invalid image format or dimensions')
             if getattr(original, 'is_animated', False):
                 raise ValueError('Animated images are not supported')
@@ -33,4 +33,4 @@ def prepare_image(file):
             image.save(output, 'JPEG', quality=90)
             return output.getvalue()
     except Exception:
-        raise ValueError('Use a valid JPEG, PNG or WebP photo under 25 megapixels')
+        raise ValueError('Use a valid JPEG, PNG or WebP photo under 30 megapixels')
